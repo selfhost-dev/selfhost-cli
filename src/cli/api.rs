@@ -4,6 +4,7 @@
 //! method, parameters, headers and output behave like the rest of the CLI
 //! (profile sign-in, organization handling, envelope errors, exit codes).
 
+use std::io::Write;
 use std::str::FromStr as _;
 
 use clap::Args;
@@ -16,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::output::strip_control_characters;
 
 use super::{
-    GlobalArgs, human_output, no_organization_selected, org_reference, print, resolve_org_pid,
+    GlobalArgs, human_output, no_organization_selected, org_reference, resolve_org_pid,
     unscoped_client,
 };
 
@@ -58,10 +59,14 @@ pub struct ApiArgs {
     /// Print nothing; the exit code says how it went
     #[arg(long = "silent")]
     pub silent: bool,
+
+    /// Save a non-JSON response body to this file instead of printing it
+    #[arg(long = "output-file", value_name = "FILE")]
+    pub output_file: Option<String>,
 }
 
 /// `selfhost api`: validate everything, resolve the organization, send one raw
-/// request and print the response envelope (or the raw text for non-JSON bodies).
+/// request and print the response envelope (or the raw bytes for non-JSON bodies).
 pub async fn run(global: &GlobalArgs, args: ApiArgs) -> Result<()> {
     let sends_fields = !args.raw_fields.is_empty() || !args.fields.is_empty();
     let method = resolve_method(args.method.as_deref(), sends_fields || args.input.is_some())?;
@@ -107,22 +112,81 @@ pub async fn run(global: &GlobalArgs, args: ApiArgs) -> Result<()> {
         .await?;
 
     let data = classify_raw(response.status, &response.body)?;
-    if args.silent {
+    let mut stdout = std::io::stdout().lock();
+    emit_response(
+        &mut stdout,
+        global,
+        response.status,
+        &response.headers,
+        &data,
+        EmitOptions {
+            include: args.include,
+            silent: args.silent,
+            output_file: args.output_file.as_deref(),
+        },
+    )
+}
+
+/// The output flags for one `api` response.
+struct EmitOptions<'a> {
+    include: bool,
+    silent: bool,
+    output_file: Option<&'a str>,
+}
+
+/// Send one classified response to its destination: a `--output-file` for a
+/// non-JSON body, stdout otherwise. A file body is the exact bytes the server
+/// sent and stdout stays empty for it (status and headers still print with
+/// `--include`); `--silent` prints nothing on stdout. A JSON envelope is
+/// unaffected by `--output-file` and renders exactly as before.
+fn emit_response(
+    stdout: &mut dyn Write,
+    global: &GlobalArgs,
+    status: reqwest::StatusCode,
+    headers: &[(String, String)],
+    data: &RawData,
+    options: EmitOptions<'_>,
+) -> Result<()> {
+    if let (RawData::Bytes(bytes), Some(path)) = (data, options.output_file) {
+        write_output_file(path, bytes)?;
+        if options.silent {
+            return Ok(());
+        }
+        if options.include {
+            // The usual include rendering, with no body after the separator.
+            return write_stdout(stdout, &format_include_bytes(status, headers, b""));
+        }
         return Ok(());
     }
-    if args.include {
-        let rendered = render_body(global, &data)?;
-        println!(
-            "{}",
-            format_include(response.status, &response.headers, &rendered)
-        );
-    } else {
-        match &data {
-            RawData::Json(value) => print(global, value)?,
-            RawData::Text(text) => println!("{}", render_text(global, text)),
-        }
+    if options.silent {
+        return Ok(());
     }
-    Ok(())
+    let body = render_body_bytes(global, data)?;
+    let mut out = if options.include {
+        format_include_bytes(status, headers, &body)
+    } else {
+        body
+    };
+    // A JSON envelope ends with the newline the old `println!` added; a raw
+    // body gains no trailing newline.
+    if matches!(data, RawData::Json(_)) {
+        out.push(b'\n');
+    }
+    write_stdout(stdout, &out)
+}
+
+/// Write bytes to stdout, with the same plain error wording as a file write.
+fn write_stdout(stdout: &mut dyn Write, bytes: &[u8]) -> Result<()> {
+    stdout
+        .write_all(bytes)
+        .and_then(|()| stdout.flush())
+        .map_err(|err| Error::Other(anyhow::anyhow!("cannot write to stdout: {err}")))
+}
+
+/// Create or truncate `path` with exactly `bytes`.
+fn write_output_file(path: &str, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes)
+        .map_err(|err| Error::Other(anyhow::anyhow!("cannot write output file '{path}': {err}")))
 }
 
 /// The method for this run: an explicit `-X` wins (case-insensitively),
@@ -354,11 +418,11 @@ fn is_unscoped_endpoint(endpoint: &str) -> bool {
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
-/// `--include` output: the status line, the response headers sorted by
-/// lowercase name, a blank line, then the rendered body. Header values are
+/// `--include` headers: the status line and the response headers sorted by
+/// lowercase name, with no body and no trailing blank line. Header values are
 /// server-controlled, so control and bidi characters are stripped before they
 /// reach the terminal.
-fn format_include(status: reqwest::StatusCode, headers: &[(String, String)], body: &str) -> String {
+fn format_include_headers(status: reqwest::StatusCode, headers: &[(String, String)]) -> String {
     let mut sorted: Vec<(&str, &str)> = headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
@@ -369,12 +433,23 @@ fn format_include(status: reqwest::StatusCode, headers: &[(String, String)], bod
         let value = strip_control_characters(value);
         out.push_str(&format!("\n{name}: {value}"));
     }
-    out.push_str("\n\n");
-    out.push_str(body);
     out
 }
 
-/// A non-JSON response body for the resolved format: table cells strip control
+/// `--include` output as bytes: the headers, a blank line, then the body bytes
+/// exactly as rendered, so a binary body follows them unchanged.
+fn format_include_bytes(
+    status: reqwest::StatusCode,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = format_include_headers(status, headers).into_bytes();
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(body);
+    out
+}
+
+/// A text response body for the resolved format: table cells strip control
 /// characters, JSON and YAML stay byte-exact.
 fn render_text(global: &GlobalArgs, text: &str) -> String {
     if human_output(global) {
@@ -384,15 +459,26 @@ fn render_text(global: &GlobalArgs, text: &str) -> String {
     }
 }
 
+/// A non-JSON body for stdout: valid UTF-8 text gets the table cleanup above,
+/// anything else passes through byte-for-byte, in every format.
+fn render_bytes(global: &GlobalArgs, bytes: &[u8]) -> Vec<u8> {
+    if human_output(global)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return render_text(global, text).into_bytes();
+    }
+    bytes.to_vec()
+}
+
 /// The response body for `--include`: the envelope rendered in the resolved
-/// format, raw text otherwise.
-fn render_body(global: &GlobalArgs, data: &RawData) -> Result<String> {
+/// format, the raw bytes otherwise.
+fn render_body_bytes(global: &GlobalArgs, data: &RawData) -> Result<Vec<u8>> {
     match data {
         RawData::Json(value) => {
             let format = crate::output::Format::resolve(global.format, global.json);
-            Ok(format.render(value)?)
+            Ok(format.render(value)?.into_bytes())
         }
-        RawData::Text(text) => Ok(render_text(global, text)),
+        RawData::Bytes(bytes) => Ok(render_bytes(global, bytes)),
     }
 }
 
@@ -773,27 +859,28 @@ mod tests {
 
     #[test]
     fn include_output_sorts_headers_and_separates_the_body() {
-        let out = format_include(
+        let out = format_include_bytes(
             status_code(200),
             &[
                 ("X-Trace".to_string(), "1".to_string()),
                 ("content-type".to_string(), "application/json".to_string()),
             ],
-            "{}",
+            b"{}",
         );
         assert_eq!(
             out,
-            "HTTP 200\ncontent-type: application/json\nX-Trace: 1\n\n{}"
+            b"HTTP 200\ncontent-type: application/json\nX-Trace: 1\n\n{}".to_vec()
         );
     }
 
     #[test]
     fn include_output_drops_control_sequences_from_header_values() {
-        let out = format_include(
+        let out = format_include_bytes(
             status_code(200),
             &[("X-Trace".to_string(), "\u{1b}]52;c;xyz\u{7}".to_string())],
-            "{}",
+            b"{}",
         );
+        let out = String::from_utf8_lossy(&out).into_owned();
         let value_line = out
             .lines()
             .find(|line| line.starts_with("X-Trace:"))
@@ -811,5 +898,210 @@ mod tests {
         let mut piped = global();
         piped.json = true;
         assert_eq!(render_text(&piped, dirty), dirty);
+    }
+
+    const BINARY: &[u8] = b"%PDF-1.7\n\xff\xfe\x80\x81binary\n";
+
+    fn emit(
+        global: &GlobalArgs,
+        data: &RawData,
+        include: bool,
+        silent: bool,
+        output_file: Option<&str>,
+        headers: &[(String, String)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        emit_response(
+            &mut out,
+            global,
+            status_code(200),
+            headers,
+            data,
+            EmitOptions {
+                include,
+                silent,
+                output_file,
+            },
+        )
+        .unwrap();
+        out
+    }
+
+    fn table_global() -> GlobalArgs {
+        let mut global = global();
+        global.format = Some(crate::output::Format::Table);
+        global
+    }
+
+    fn output_path(suffix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("selfhost-api-{suffix}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn a_binary_body_goes_to_stdout_unchanged_without_a_newline() {
+        let data = RawData::Bytes(BINARY.to_vec());
+        let out = emit(&table_global(), &data, false, false, None, &[]);
+        assert_eq!(out, BINARY);
+    }
+
+    #[test]
+    fn a_text_body_keeps_table_cleanup_and_gains_no_newline() {
+        let data = RawData::Bytes(b"a\x1bb\x07c".to_vec());
+        let out = emit(&table_global(), &data, false, false, None, &[]);
+        assert_eq!(out, b"abc");
+    }
+
+    #[test]
+    fn a_binary_body_with_an_output_file_lands_in_the_file_and_stdout_stays_empty() {
+        let path = output_path("binary-file");
+        std::fs::write(&path, b"longer previous contents").unwrap();
+        let data = RawData::Bytes(BINARY.to_vec());
+        let out = emit(
+            &table_global(),
+            &data,
+            false,
+            false,
+            Some(path.to_str().unwrap()),
+            &[],
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), BINARY);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Served bytes cross the whole raw path into the output file unchanged:
+    /// loopback server, raw client, classify, then emit with a file.
+    #[tokio::test]
+    async fn served_binary_bytes_land_in_the_output_file_unchanged() {
+        use std::io::Read as _;
+
+        let payload: Vec<u8> = b"%PDF-1.7\n\xff\xfe\x80\x81served\n".to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = payload.clone();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = socket.read(&mut buf);
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&served);
+            socket.write_all(&response).unwrap();
+            socket.shutdown(std::net::Shutdown::Both).ok();
+        });
+
+        let path = output_path("served-file");
+        let _ = std::fs::remove_file(&path);
+        let client = crate::api::ApiClient::with_token(
+            &format!("http://{addr}"),
+            "test-token".to_string(),
+            5,
+        );
+        let response = client
+            .raw(Method::GET, "/receipt.pdf", &[], None, &[])
+            .await
+            .unwrap();
+        let data = classify_raw(response.status, &response.body).unwrap();
+        let mut out = Vec::new();
+        emit_response(
+            &mut out,
+            &global(),
+            response.status,
+            &response.headers,
+            &data,
+            EmitOptions {
+                include: false,
+                silent: false,
+                output_file: Some(path.to_str().unwrap()),
+            },
+        )
+        .unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_json_envelope_with_an_output_file_still_prints_and_writes_no_file() {
+        let path = output_path("json-file");
+        let _ = std::fs::remove_file(&path);
+        let mut json_global = global();
+        json_global.json = true;
+        let value = serde_json::json!({"status":"success","data":{"id":1}});
+        let data = RawData::Json(value.clone());
+        let out = emit(
+            &json_global,
+            &data,
+            false,
+            false,
+            Some(path.to_str().unwrap()),
+            &[],
+        );
+        let expected = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+        assert_eq!(out, expected.as_bytes());
+        assert!(
+            !path.exists(),
+            "no output file is written for a JSON envelope"
+        );
+    }
+
+    #[test]
+    fn an_include_binary_body_follows_the_headers_unchanged() {
+        let headers = vec![("content-type".to_string(), "application/pdf".to_string())];
+        let data = RawData::Bytes(BINARY.to_vec());
+        let out = emit(&table_global(), &data, true, false, None, &headers);
+        let mut expected = b"HTTP 200\ncontent-type: application/pdf\n\n".to_vec();
+        expected.extend_from_slice(BINARY);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn an_output_file_with_include_prints_only_the_headers() {
+        let path = output_path("include-file");
+        let _ = std::fs::remove_file(&path);
+        let headers = vec![("content-type".to_string(), "application/pdf".to_string())];
+        let data = RawData::Bytes(BINARY.to_vec());
+        let out = emit(
+            &table_global(),
+            &data,
+            true,
+            false,
+            Some(path.to_str().unwrap()),
+            &headers,
+        );
+        assert_eq!(out, b"HTTP 200\ncontent-type: application/pdf\n\n");
+        assert_eq!(std::fs::read(&path).unwrap(), BINARY);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_output_file_with_silent_writes_the_file_quietly() {
+        let path = output_path("silent-file");
+        let _ = std::fs::remove_file(&path);
+        let data = RawData::Bytes(BINARY.to_vec());
+        let out = emit(
+            &table_global(),
+            &data,
+            false,
+            true,
+            Some(path.to_str().unwrap()),
+            &[],
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), BINARY);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_silent_binary_body_prints_nothing() {
+        let data = RawData::Bytes(BINARY.to_vec());
+        let out = emit(&table_global(), &data, false, true, None, &[]);
+        assert!(out.is_empty(), "{out:?}");
     }
 }

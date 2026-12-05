@@ -272,6 +272,7 @@ fn help_documents_every_api_flag() {
         "--header",
         "--include",
         "--silent",
+        "--output-file",
     ] {
         assert!(
             stdout.contains(flag),

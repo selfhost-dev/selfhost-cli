@@ -146,16 +146,22 @@ resolved.
 
 - Default: the full response envelope (`{"status":…,"data":{…}}`), not just
   `data`, so every documented `.data.…` jq path works. A success body that is
-  not the envelope shape (plain text, HTML, a bare array) is printed as raw
-  text.
+  not the envelope shape (plain text, HTML, a bare array, a PDF) is printed as
+  the exact bytes the server sent, with no added trailing newline, so
+  redirecting stdout to a file gives a byte-identical download.
 - `-o table|json|yaml` or `--json`: table is the default on a terminal, JSON
   when piped. Plain-text bodies keep control characters in JSON/YAML and have
-  them stripped in table mode (JSON payloads are escaped by the serializer).
+  them stripped in table mode (JSON payloads are escaped by the serializer);
+  binary bodies are never cleaned.
 - `-i` / `--include` prints `HTTP <status>`, then the response headers sorted by
   lowercase name (original casing kept), a blank line, then the body rendered in
-  the resolved format.
+  the resolved format — the raw bytes for a non-JSON body.
 - `--silent` prints nothing on stdout and leaves the exit code to say how it
   went; failures still print their error on stderr.
+- `--output-file <path>` writes a non-JSON success body to that file (creating
+  or truncating it) instead of stdout, so stdout carries no body. With `-i` the
+  status line and headers still print; with `--silent` nothing prints. A JSON
+  envelope ignores the option, prints as usual, and no file is written.
 
 ## Errors and exit codes
 

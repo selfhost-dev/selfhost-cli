@@ -162,6 +162,7 @@ live command. `selfhost api [OPTIONS] <ENDPOINT>`
 | `-H, --header <NAME: VALUE>` | Extra header (repeatable) |
 | `-i, --include` | Show the status line and headers with the response |
 | `--silent` | Print nothing; the exit code says how it went |
+| `--output-file <FILE>` | Save a non-JSON response body to this file instead of printing it |
 
 Defaults to GET and switches to POST when fields or a body are present
 (`src/cli/api.rs`). `{org}` in the path is replaced with the resolved

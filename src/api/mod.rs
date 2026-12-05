@@ -62,8 +62,9 @@ fn json_object(body: &Option<RawBody>) -> Option<&Value> {
     }
 }
 
-/// One raw response: the status, the headers and the body text, so the caller
-/// can print the status line and headers (`-i`) or just the body.
+/// One raw response: the status, the headers and the body bytes, so the caller
+/// can print the status line and headers (`-i`) or just the body. The body
+/// stays bytes end to end; no text decoding happens on this path.
 #[derive(Debug, Clone)]
 pub struct RawResponse {
     /// The HTTP status.
@@ -71,7 +72,7 @@ pub struct RawResponse {
     /// Response headers as `name`/`value` pairs.
     pub headers: Vec<(String, String)>,
     /// The whole response body.
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 // Slice 1 staging: the resource modules that call `ApiClient` land after the
@@ -172,7 +173,7 @@ impl ApiClient {
     /// organization in the body only — the query gets no copy, because the
     /// platform's parameter merge would let that copy win. A body that cannot
     /// carry it (raw bytes, a non-object JSON body) and a body-less GET keep
-    /// the query-string injection. The full status, headers and body text come
+    /// the query-string injection. The full status, headers and body bytes come
     /// back unclassified so the caller can print them (`-i`) or run
     /// [`classify_raw`].
     pub async fn raw(
@@ -262,8 +263,8 @@ impl ApiClient {
                     )
                 })
                 .collect();
-            let text = response
-                .text()
+            let bytes = response
+                .bytes()
                 .await
                 .map_err(|err| transport_error(path, err))?;
 
@@ -276,7 +277,7 @@ impl ApiClient {
             return Ok(RawResponse {
                 status,
                 headers: response_headers,
-                body: text,
+                body: bytes.to_vec(),
             });
         }
     }
@@ -405,8 +406,8 @@ impl ApiClient {
                 .map_err(|err| transport_error(path, err))?;
             let status = response.status();
             let retry_after = retry_after_secs(response.headers());
-            let text = response
-                .text()
+            let bytes = response
+                .bytes()
                 .await
                 .map_err(|err| transport_error(path, err))?;
 
@@ -417,6 +418,9 @@ impl ApiClient {
                 tokio::time::sleep(Duration::from_secs(retry_after)).await;
                 continue;
             }
+            // The typed path still parses the envelope from the response bytes
+            // as text, exactly as the text read did for valid JSON.
+            let text = String::from_utf8_lossy(&bytes);
             return classify(status, &text);
         }
     }
@@ -483,52 +487,57 @@ fn classify(status: reqwest::StatusCode, body: &str) -> Result<Value> {
     }
 }
 
-/// One classified raw body: the full response envelope, or raw text when the
-/// body is not JSON. An empty JSON success body prints as `null`, like the
-/// typed path's JSON.
+/// One classified raw body: the full response envelope, or the raw bytes when
+/// the body is not the envelope. An empty JSON success body prints as `null`,
+/// like the typed path's JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawData {
     /// Full envelope object (or `Null` for an empty JSON success body).
     Json(Value),
-    /// A non-JSON body, printed as raw text.
-    Text(String),
+    /// A non-envelope body, carried as the exact bytes the server sent.
+    Bytes(Vec<u8>),
 }
 
-/// [`classify`] for [`ApiClient::raw`]: the same error map (401, 402, 429,
-/// everything else with its HTTP code), except success keeps the full
-/// `{status,data}` envelope instead of unwrapping to `data`. A success body
-/// that is not JSON comes back as [`RawData::Text`] instead of succeeding
-/// with `Null`.
-pub fn classify_raw(status: reqwest::StatusCode, body: &str) -> Result<RawData> {
-    if body.trim().is_empty() {
-        return classify(status, body).map(RawData::Json);
+/// [`classify`] for [`ApiClient::raw`] over the body bytes: the same error map
+/// (401, 402, 429, everything else with its HTTP code), except success keeps
+/// the full `{status,data}` envelope instead of unwrapping to `data`. A
+/// success body that is not the envelope comes back as [`RawData::Bytes`]
+/// instead of succeeding with `Null`. Bytes are parsed directly; a lossy text
+/// view is used only to classify an error, whose snippet stays text.
+pub fn classify_raw(status: reqwest::StatusCode, body: &[u8]) -> Result<RawData> {
+    // An empty or whitespace-only text body takes the JSON path, as before.
+    if let Ok(text) = std::str::from_utf8(body)
+        && text.trim().is_empty()
+    {
+        return classify(status, text).map(RawData::Json);
     }
-    match serde_json::from_str::<Value>(body) {
+    match serde_json::from_slice::<Value>(body) {
         Ok(value @ Value::Object(_)) => {
             let envelope_status = value.get("status").and_then(Value::as_str);
             if status.is_success() && envelope_status != Some("error") {
                 Ok(RawData::Json(value))
             } else {
-                Err(classify(status, body).unwrap_err())
+                Err(classify_lossy(status, body).unwrap_err())
             }
         }
-        // Not the envelope shape (plain text, HTML, a bare array): errors with
-        // a status still classify, successes print the raw text.
-        Ok(_) => {
+        // Not the envelope shape (plain text, HTML, a bare array, binary):
+        // errors with a status still classify, successes carry the raw bytes.
+        _ => {
             if status.is_success() {
-                Ok(RawData::Text(body.to_string()))
+                Ok(RawData::Bytes(body.to_vec()))
             } else {
-                Err(classify(status, body).unwrap_err())
-            }
-        }
-        Err(_) => {
-            if status.is_success() {
-                Ok(RawData::Text(body.to_string()))
-            } else {
-                Err(classify(status, body).unwrap_err())
+                Err(classify_lossy(status, body).unwrap_err())
             }
         }
     }
+}
+
+/// [`classify`] over a lossy UTF-8 text view of the bytes, for error reporting
+/// only: the message and snippet in an error stay readable text, as they were
+/// when the body was read as text.
+fn classify_lossy(status: reqwest::StatusCode, body: &[u8]) -> Result<Value> {
+    let text = String::from_utf8_lossy(body);
+    classify(status, &text)
 }
 
 /// Message used when the error body carries no `message`: the HTTP status plus
@@ -833,10 +842,35 @@ mod tests {
         buf.len() >= end + 4 + length
     }
 
+    fn http_bytes_response(
+        status_line: &str,
+        content_type: &str,
+        extra: &str,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
     /// Serve the canned responses in order on a loopback port, recording every
     /// request line-and-body it received. A request is recorded before its
     /// response is written, so `try_iter` after an awaited call always sees it.
     async fn serve(responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        serve_raw(
+            responses
+                .into_iter()
+                .map(|response| response.into_bytes())
+                .collect(),
+        )
+        .await
+    }
+
+    async fn serve_raw(responses: Vec<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (sink, captured) = std::sync::mpsc::channel();
@@ -856,7 +890,7 @@ mod tests {
                     }
                 }
                 sink.send(buf).unwrap();
-                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&response).await.unwrap();
                 socket.shutdown().await.ok();
             }
         });
@@ -1186,7 +1220,7 @@ mod tests {
     fn raw_success_envelope_keeps_status_and_data_for_projects() {
         let body =
             r#"{"status":"success","data":{"projects":[]},"message":null,"status_code":200}"#;
-        match classify_raw(status(200), body).unwrap() {
+        match classify_raw(status(200), body.as_bytes()).unwrap() {
             RawData::Json(value) => {
                 assert_eq!(value["status"], serde_json::json!("success"), "{value}");
                 assert_eq!(value["data"]["projects"], serde_json::json!([]), "{value}");
@@ -1200,7 +1234,7 @@ mod tests {
     #[test]
     fn raw_server_types_envelope_keeps_data_locations() {
         let body = r#"{"status":"success","data":{"locations":[{"code":"fsn1"}]},"message":null,"status_code":200}"#;
-        match classify_raw(status(200), body).unwrap() {
+        match classify_raw(status(200), body.as_bytes()).unwrap() {
             RawData::Json(value) => {
                 assert_eq!(value["status"], serde_json::json!("success"), "{value}");
                 assert_eq!(
@@ -1217,7 +1251,7 @@ mod tests {
     #[test]
     fn raw_service_create_202_keeps_data_service_pid() {
         let body = r#"{"status":"success","data":{"service":{"pid":"prj_svc_1"}},"message":null,"status_code":202}"#;
-        match classify_raw(status(202), body).unwrap() {
+        match classify_raw(status(202), body.as_bytes()).unwrap() {
             RawData::Json(value) => {
                 assert_eq!(
                     value["data"]["service"]["pid"],
@@ -1233,7 +1267,7 @@ mod tests {
     #[test]
     fn raw_fetch_dispatch_202_keeps_data_fetch_pid() {
         let dispatch = r#"{"status":"success","data":{"fetch":{"pid":"fetch_1","status":"pending"}},"message":null,"status_code":202}"#;
-        match classify_raw(status(202), dispatch).unwrap() {
+        match classify_raw(status(202), dispatch.as_bytes()).unwrap() {
             RawData::Json(value) => {
                 assert_eq!(
                     value["data"]["fetch"]["pid"],
@@ -1245,7 +1279,7 @@ mod tests {
         }
 
         let poll = r#"{"status":"success","data":{"fetches":[{"pid":"fetch_1","status":"completed"}]},"message":null,"status_code":200}"#;
-        match classify_raw(status(200), poll).unwrap() {
+        match classify_raw(status(200), poll.as_bytes()).unwrap() {
             RawData::Json(value) => {
                 assert_eq!(
                     value["data"]["fetches"][0]["status"],
@@ -1284,5 +1318,92 @@ mod tests {
             }
             other => panic!("expected Json envelope, got {other:?}"),
         }
+    }
+
+    /// A binary payload (bytes that are not valid UTF-8, as a PDF font stream
+    /// carries) crosses the raw client unchanged: same length, same bytes.
+    #[tokio::test]
+    async fn live_raw_binary_response_returns_the_served_bytes_unchanged() {
+        let payload: Vec<u8> =
+            b"%PDF-1.7\nstream\n\xff\xfe\x80\x81\x00\x01binary\xe2\x82\xac\nendstream".to_vec();
+        let response = http_bytes_response("200 OK", "application/pdf", "", &payload);
+        let (base, _captured) = serve_raw(vec![response]).await;
+
+        let raw = client(&base)
+            .raw(
+                reqwest::Method::GET,
+                "/v1/invoices/inv_1/receipt.pdf",
+                &[],
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(raw.body, payload);
+    }
+
+    #[test]
+    fn a_binary_success_body_classifies_as_raw_bytes() {
+        let payload: Vec<u8> = b"%PDF-1.7\n\xff\xfe\x80binary".to_vec();
+        match classify_raw(status(200), &payload).unwrap() {
+            RawData::Bytes(bytes) => assert_eq!(bytes, payload),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_whitespace_only_success_body_still_classifies_as_null_json() {
+        // `trim()` semantics are unchanged for text bodies, including
+        // whitespace outside ASCII.
+        for body in ["".as_bytes(), b"  \n", "\u{a0}\u{2003}".as_bytes()] {
+            match classify_raw(status(200), body).unwrap() {
+                RawData::Json(value) => assert_eq!(value, Value::Null),
+                other => panic!("expected Json null, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_binary_error_body_still_reports_a_text_snippet() {
+        let payload: Vec<u8> = b"<html>upstream \xff down</html>".to_vec();
+        let err = classify_raw(status(503), &payload).unwrap_err();
+        match err {
+            Error::Other(err) => {
+                let text = err.to_string();
+                assert!(text.contains("HTTP 503"), "{text}");
+                assert!(text.contains("upstream"), "{text}");
+                assert!(text.contains("down"), "{text}");
+            }
+            other => panic!("expected Other, got {other:?}"),
+        }
+    }
+
+    /// A binary body after one rate-limit replay crosses the raw client
+    /// unchanged, and the request really was sent twice.
+    #[tokio::test]
+    async fn live_raw_binary_response_survives_one_rate_limit_replay() {
+        let payload: Vec<u8> = b"%PDF-1.7\n\xff\xfe\x80binary".to_vec();
+        let limited = http_bytes_response(
+            "429 Too Many Requests",
+            "application/json",
+            "Retry-After: 1\r\n",
+            b"",
+        );
+        let ok = http_bytes_response("200 OK", "application/pdf", "", &payload);
+        let (base, captured) = serve_raw(vec![limited, ok]).await;
+
+        let raw = client(&base)
+            .raw(reqwest::Method::GET, "/receipt.pdf", &[], None, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(raw.body, payload);
+        let requests = drain(&captured).join("");
+        assert_eq!(
+            requests.matches("GET /receipt.pdf").count(),
+            2,
+            "{requests}"
+        );
     }
 }

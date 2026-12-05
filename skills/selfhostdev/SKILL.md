@@ -194,7 +194,9 @@ When a typed command for the group lands later, it replaces the raw calls.
   equals `-o json`. `-q/--quiet` does not silence output: it is read in exactly
   one place, to drop `auth token`'s "expires shortly" warning on stderr. Every
   other command ignores it, so `selfhost api … -q` still prints its data on
-  stdout. On `api`, `--silent` is the flag that prints no body at all.
+  stdout. On `api`, `--silent` prints no body on stdout, and a non-JSON body
+  prints as the exact bytes the server sent (no added newline), so a PDF
+  download redirected to a file stays identical to the server's bytes.
 
 ## Raw API access
 
@@ -211,8 +213,10 @@ endpoints with no typed command; prefer a typed command when the group is live.
   whitespace or `..` segments are usage errors.
 - `-H 'Name: value'` adds a header; `authorization`, `accept`, `content-type` and
   `content-length` are managed by the CLI and rejected. `-i` shows status and
-  headers, `--silent` prints nothing (exit code only). Failures keep the API's
-  message and the usual exit codes.
+  headers, `--silent` prints nothing (exit code only), and
+  `--output-file <path>` saves a non-JSON body to a file instead of printing
+  it (JSON envelopes still print). Failures keep the API's message and the
+  usual exit codes.
 
 Load [references/api.md](references/api.md) when you need endpoint patterns,
 envelope shapes or worked examples.
