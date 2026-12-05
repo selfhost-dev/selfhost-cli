@@ -1004,11 +1004,12 @@ fn an_entry_that_declares_too_much_is_refused_before_anything_is_written() {
 }
 
 /// The size an entry declares is not trusted on its own. Here it is rewritten
-/// down to something small, so the declared check passes and the entry is
-/// stopped mid-stream instead — which is the only thing standing between a
-/// tiny archive and an unbounded file on disk.
+/// down to something small, so the declared check passes; the reader then
+/// refuses the entry when the inflated bytes pass that declared size, which
+/// is the only thing standing between a tiny archive and an unbounded file
+/// on disk through a lying central directory.
 #[test]
-fn an_entry_that_inflates_past_the_cap_is_refused() {
+fn an_entry_larger_than_its_declared_size_is_refused() {
     let directory = tempfile::tempdir().expect("a temporary directory");
     let archive = directory.path().join("release.zip");
     // Ten times the cap of bytes that compress to a fraction of it: the archive
@@ -1019,9 +1020,14 @@ fn an_entry_that_inflates_past_the_cap_is_refused() {
     let out = directory.path().join("out");
 
     let err = super::extract_executable(&archive, &out, CAP)
-        .expect_err("an entry that inflates past the cap is refused");
+        .expect_err("an entry larger than its declared size is refused");
 
-    assert!(message(&err).contains("past the 4096 bytes"), "{err}");
+    let text = message(&err);
+    assert!(
+        text.contains("larger than its declared uncompressed size"),
+        "{text}"
+    );
+    assert!(text.contains("cannot unpack the release archive"), "{text}");
     let written = fs::metadata(&out).map(|meta| meta.len()).unwrap_or(0);
     assert!(
         written <= CAP as u64,
