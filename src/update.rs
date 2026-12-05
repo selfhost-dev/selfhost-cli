@@ -658,7 +658,9 @@ fn extract_executable(archive: &Path, out: &Path, cap: usize) -> Result<()> {
     let mut entry = zip
         .by_index(0)
         .map_err(|err| Error::Other(anyhow!("cannot read the Windows release archive: {err}")))?;
-    let name = entry.name().to_string();
+    let name = entry
+        .name()
+        .map_err(|err| Error::Other(anyhow!("cannot read the Windows release archive: {err}")))?;
     // Two separate refusals, because two separate things are wrong: a name
     // with a separator names something *inside* the archive that is not at its
     // root, and a name that is a `..` component tries to climb out of the
